@@ -291,7 +291,9 @@ def _entry_credentials(entry: PooledCredential) -> Credentials:
         start_url=str(extra["start_url"]),
         expires_at=expires_at,
         client_secret_expires_at=float(extra.get("client_secret_expires_at") or 0),
-        profile_arn=str(_PROFILE_ARNS.get(credential_id) or ""),
+        # The pool row is authoritative across restarts; the process cache only
+        # covers rows written before the ARN was stored in extra.
+        profile_arn=str(extra.get("profile_arn") or _PROFILE_ARNS.get(credential_id) or ""),
         credential_id=credential_id,
     )
 
@@ -300,6 +302,15 @@ def _pool_entry(creds: Credentials, *, label: str, source: str = SOURCE) -> Pool
     from agent.credential_pool import AUTH_TYPE_OAUTH, PooledCredential
 
     social_extra = {"kiro_login": "social", "region": creds.region, "profile_arn": creds.profile_arn}
+    extra = {
+        "client_id": creds.client_id,
+        "client_secret": creds.client_secret,
+        "region": creds.region,
+        "start_url": creds.start_url,
+        "client_secret_expires_at": creds.client_secret_expires_at,
+    }
+    if creds.profile_arn:
+        extra["profile_arn"] = creds.profile_arn
     return PooledCredential(
         provider=PROVIDER,
         id=uuid.uuid4().hex[:6],
@@ -311,13 +322,7 @@ def _pool_entry(creds: Credentials, *, label: str, source: str = SOURCE) -> Pool
         access_token=creds.access_token,
         refresh_token=creds.refresh_token,
         expires_at_ms=int(creds.expires_at * 1000),
-        extra=social_extra if creds.is_social else {
-            "client_id": creds.client_id,
-            "client_secret": creds.client_secret,
-            "region": creds.region,
-            "start_url": creds.start_url,
-            "client_secret_expires_at": creds.client_secret_expires_at,
-        },
+        extra=social_extra if creds.is_social else extra,
     )
 
 
@@ -451,7 +456,15 @@ def login(
         )
         return uri, user_code
     creds, uri, user_code = _device_login(start_url, region)
-    persist_credentials(creds, label=label, priority=priority)
+    # Discover before persisting: an unusable IAM login belongs in `hermes auth add kiro`,
+    # not in every later request. Builder ID returns without a control-plane call.
+    from client import _ensure_profile_arn
+
+    _ensure_profile_arn(creds)
+    entry = persist_credentials(creds, label=label, priority=priority)
+    if creds.profile_arn:
+        creds.credential_id = entry.id
+        remember_profile_arn(creds)
     return uri, user_code
 
 
@@ -650,6 +663,17 @@ def auth_handler(action: str, args: Any) -> bool:
         priority=getattr(args, "priority", None),
     )
     print("Added Kiro OAuth credentials to the Hermes credential pool.")
+    from agent.credential_pool import load_pool
+
+    if len(load_pool(PROVIDER).entries()) > 1:
+        print(
+            "Warning: Multiple Kiro accounts are configured. "
+            "Hermes does not switch accounts when included credits run out; "
+            "usage-based rotation happens only when Kiro returns a usage-limit error. "
+            "If extra usage is enabled, the current account may incur additional charges "
+            "before that happens—even if another account still has included credits. "
+            "To avoid these charges, disable extra usage in each account’s Kiro settings."
+        )
     return True
 
 

@@ -6,6 +6,7 @@ import collections.abc
 import hashlib
 import json
 import logging
+import math
 import platform
 import time
 from datetime import datetime, timezone
@@ -213,24 +214,48 @@ def get_usage_limits() -> dict:
     return _rest(creds, "getUsageLimits", query)
 
 
-def _bonuses(bucket: dict) -> list:
-    """Active gifted/promo credit grants of one bucket as (name, used, limit, expires_at)."""
-    out = []
-    for bonus in bucket.get("bonuses") or []:
-        if not isinstance(bonus, dict) or str(bonus.get("status") or "ACTIVE").upper() != "ACTIVE":
+def _quota_value(item: dict, precise: str, legacy: str):
+    """Kiro sends exact decimals alongside rounded legacy fields; prefer the exact one."""
+    value = item.get(precise)
+    return item.get(legacy) if value is None else value
+
+
+def _quota_number(value: object) -> float | None:
+    try:
+        number = float(str(value))
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _quota_reset_at(value: object):
+    number = _quota_number(value)
+    if number is None or number <= 0:
+        return None
+    try:
+        return datetime.fromtimestamp(number / 1000 if number > 10_000_000_000 else number, tz=timezone.utc)
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def _active_grants(bucket: dict) -> list[tuple[str, float, float, object]]:
+    """Free trials and bonuses only add allowance while ACTIVE and non-empty."""
+    grants: list[tuple[str, float, float, object]] = []
+    trial = bucket.get("freeTrialInfo")
+    if isinstance(trial, dict) and str(trial.get("freeTrialStatus") or "").strip().upper() == "ACTIVE":
+        used = _quota_number(_quota_value(trial, "currentUsageWithPrecision", "currentUsage")) or 0.0
+        limit = _quota_number(_quota_value(trial, "usageLimitWithPrecision", "usageLimit"))
+        if limit is not None and limit > 0:
+            grants.append(("Free trial", used, limit, trial.get("freeTrialExpiry")))
+    bonuses = bucket.get("bonuses")
+    for bonus in bonuses if isinstance(bonuses, list) else []:
+        if not isinstance(bonus, dict) or str(bonus.get("status") or "").strip().upper() != "ACTIVE":
             continue
-        try:
-            used, limit = float(str(bonus.get("currentUsage"))), float(str(bonus.get("usageLimit")))
-        except (TypeError, ValueError):
-            continue
-        expires = None
-        try:
-            stamp = float(str(bonus.get("expiresAt")))
-            expires = datetime.fromtimestamp(stamp / 1000 if stamp > 10_000_000_000 else stamp, tz=timezone.utc)
-        except (TypeError, ValueError, OSError):
-            pass
-        out.append((str(bonus.get("displayName") or bonus.get("bonusCode") or "Bonus"), used, limit, expires))
-    return out
+        used = _quota_number(_quota_value(bonus, "currentUsageWithPrecision", "currentUsage")) or 0.0
+        limit = _quota_number(_quota_value(bonus, "usageLimitWithPrecision", "usageLimit"))
+        if limit is not None and limit > 0:
+            grants.append((str(bonus.get("displayName") or "Bonus"), used, limit, bonus.get("expiresAt")))
+    return grants
 
 
 def format_usage(data: dict) -> str:
@@ -248,41 +273,44 @@ def format_usage(data: dict) -> str:
     for index, bucket in enumerate(buckets, 1):
         if not isinstance(bucket, dict):
             continue
-        current, limit = bucket.get("currentUsage"), bucket.get("usageLimit")
+        current = _quota_value(bucket, "currentUsageWithPrecision", "currentUsage")
+        limit = _quota_value(bucket, "usageLimitWithPrecision", "usageLimit")
         name = bucket.get("displayName") or bucket.get("usageType") or bucket.get("resourceType") or f"Allowance {index}"
-        try:
-            current_number, limit_number = float(str(current)), float(str(limit))
-            included = min(current_number, limit_number)
+        current_number, limit_number = _quota_number(current), _quota_number(limit)
+        if current_number is not None and limit_number is not None:
+            included = min(max(current_number, 0.0), max(limit_number, 0.0))
             percent = f" ({included / limit_number * 100:.0f}%)" if limit_number > 0 else ""
-        except (TypeError, ValueError):
+        else:
             included, percent = current, ""
-        reset = bucket.get("nextDateReset")
-        if reset:
-            try:
-                reset = datetime.fromtimestamp(float(str(reset)), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            except (TypeError, ValueError, OSError):
-                pass
-        lines.append(f"- {name}: {display(included)}/{display(limit)}{percent}" + (f"; resets {reset}" if reset else ""))
-        for b_name, b_used, b_limit, b_expires in _bonuses(bucket):
-            b_percent = f" ({b_used / b_limit * 100:.0f}%)" if b_limit > 0 else ""
-            expiry = f"; expires {b_expires:%Y-%m-%d %H:%M UTC}" if b_expires else ""
-            lines.append(f"  Bonus {b_name}: {display(b_used)}/{display(b_limit)}{b_percent}, {display(max(b_limit - b_used, 0))} left{expiry}")
+        reset = _quota_reset_at(bucket.get("nextDateReset"))
+        reset_text = reset.strftime("%Y-%m-%d %H:%M UTC") if reset else ""
+        lines.append(f"- {name}: {display(included)}/{display(limit)}{percent}" + (f"; resets {reset_text}" if reset_text else ""))
 
-        if any(key in bucket for key in ("currentOverages", "currentOveragesWithPrecision", "overageCap", "overageCharges")):
-            overage = bucket.get("currentOveragesWithPrecision", bucket.get("currentOverages", 0))
-            cap = bucket.get("overageCapWithPrecision", bucket.get("overageCap", 0))
-            try:
-                overage_number, cap_number = float(str(overage)), float(str(cap))
-                cap_percent = f" ({overage_number / cap_number * 100:.0f}% of cap)" if cap_number > 0 else ""
-            except (TypeError, ValueError):
-                cap_percent = ""
+        grants = _active_grants(bucket)
+        if grants and current_number is not None and limit_number is not None:
+            total_used = current_number + sum(used for _, used, _, _ in grants)
+            total_limit = limit_number + sum(grant_limit for _, _, grant_limit, _ in grants)
+            total_included = min(max(total_used, 0.0), max(total_limit, 0.0))
+            total_percent = f" ({total_included / total_limit * 100:.0f}%)" if total_limit > 0 else ""
+            lines.append(f"  Total: {display(total_included)}/{display(total_limit)}{total_percent}")
+        for label, used, grant_limit, expiry in grants:
+            included = min(max(used, 0.0), grant_limit)
+            percent = f" ({included / grant_limit * 100:.0f}%)" if grant_limit > 0 else ""
+            expiry_at = _quota_reset_at(expiry)
+            expiry_text = expiry_at.strftime("%Y-%m-%d %H:%M UTC") if expiry_at else ""
+            lines.append(f"  {label}: {display(included)}/{display(grant_limit)}{percent}" + (f"; expires {expiry_text}" if expiry_text else ""))
+
+        if any(key in bucket for key in ("currentOverages", "currentOveragesWithPrecision", "overageCap", "overageCapWithPrecision", "overageCharges")):
+            overage = _quota_value(bucket, "currentOveragesWithPrecision", "currentOverages") or 0
+            cap = _quota_value(bucket, "overageCapWithPrecision", "overageCap") or 0
+            overage_number, cap_number = _quota_number(overage), _quota_number(cap)
+            cap_percent = f" ({overage_number / cap_number * 100:.0f}% of cap)" if overage_number is not None and cap_number and cap_number > 0 else ""
             plural = str(bucket.get("displayNamePlural") or f"{name}s").lower()
             extra = f"  Extra usage: {display(overage)}/{display(cap)} {plural}{cap_percent}"
             rate, charges, currency = bucket.get("overageRate"), bucket.get("overageCharges"), bucket.get("currency")
-            try:
-                extra += f"; ${float(str(charges)):.2f} {currency or 'USD'} at ${display(rate)}/{str(name).lower()}"
-            except (TypeError, ValueError):
-                pass
+            charges_number = _quota_number(charges)
+            if charges_number is not None:
+                extra += f"; ${charges_number:.2f} {currency or 'USD'} at ${display(rate)}/{str(name).lower()}"
             lines.append(extra)
     return "\n".join(lines)
 
@@ -299,19 +327,13 @@ def build_usage_snapshot(data: dict):
     for index, bucket in enumerate(buckets, 1):
         if not isinstance(bucket, dict):
             continue
-        try:
-            current = float(str(bucket.get("currentUsage")))
-            limit = float(str(bucket.get("usageLimit")))
-        except (TypeError, ValueError):
+        current = _quota_number(_quota_value(bucket, "currentUsageWithPrecision", "currentUsage"))
+        limit = _quota_number(_quota_value(bucket, "usageLimitWithPrecision", "usageLimit"))
+        if current is None or limit is None:
             continue
         included = min(max(current, 0.0), max(limit, 0.0))
         used_percent = included / limit * 100 if limit > 0 else None
-        reset_at = None
-        try:
-            reset = float(str(bucket.get("nextDateReset")))
-            reset_at = datetime.fromtimestamp(reset / 1000 if reset > 10_000_000_000 else reset, tz=timezone.utc)
-        except (TypeError, ValueError, OSError):
-            pass
+        reset_at = _quota_reset_at(bucket.get("nextDateReset"))
         name = str(
             bucket.get("displayName")
             or bucket.get("usageType")
@@ -324,16 +346,17 @@ def build_usage_snapshot(data: dict):
             reset_at=reset_at,
             detail=f"{included:g}/{limit:g}",
         ))
-        for b_name, b_used, b_limit, b_expires in _bonuses(bucket):
+        for label, used, grant_limit, expiry in _active_grants(bucket):
+            included = min(max(used, 0.0), grant_limit)
             windows.append(AccountUsageWindow(
-                label=f"{name} bonus: {b_name}",
-                used_percent=b_used / b_limit * 100 if b_limit > 0 else None,
-                reset_at=b_expires,
-                detail=f"{b_used:g}/{b_limit:g}",
+                label=label,
+                used_percent=included / grant_limit * 100 if grant_limit > 0 else None,
+                reset_at=_quota_reset_at(expiry),
+                detail=f"{included:g}/{grant_limit:g}",
             ))
-        overage = bucket.get("currentOveragesWithPrecision", bucket.get("currentOverages"))
+        overage = _quota_value(bucket, "currentOveragesWithPrecision", "currentOverages")
         if overage is not None:
-            cap = bucket.get("overageCapWithPrecision", bucket.get("overageCap"))
+            cap = _quota_value(bucket, "overageCapWithPrecision", "overageCap")
             charge = bucket.get("overageCharges")
             currency = str(bucket.get("currency") or "USD")
             text = f"{name} extra usage: {overage}"
@@ -355,6 +378,47 @@ def build_usage_snapshot(data: dict):
     )
 
 
+def _profile_arn(profile: dict, region: str) -> str:
+    arn = str(profile.get("profileArn") or profile.get("arn") or "").strip()
+    if not arn:
+        return ""
+    parts = arn.split(":", 5)
+    if (
+        len(parts) != 6
+        or parts[0] != "arn"
+        or parts[1] != "aws"
+        or parts[2] != "codewhisperer"
+        or parts[3] != region
+        or not parts[4]
+        or not parts[5].startswith("profile/")
+        or parts[5] == "profile/"
+    ):
+        raise KiroAuthError("Kiro returned an invalid profile ARN")
+    return arn
+
+
+def _profiles_in_region(creds, region: str) -> list[str]:
+    """Read every page; a token that repeats or outlives ten pages would loop forever."""
+    profiles: list[str] = []
+    next_token = ""
+    seen: set[str] = set()
+    for _ in range(10):
+        payload = {"nextToken": next_token} if next_token else {}
+        data = _management(creds, "KiroControlPlaneBearerService.ListAvailableProfiles", payload, region=region)
+        if not isinstance(data, dict):
+            raise KiroAuthError("Kiro returned an invalid profile list")
+        for profile in data.get("profiles") or []:
+            if isinstance(profile, dict) and (arn := _profile_arn(profile, region)):
+                profiles.append(arn)
+        next_token = str(data.get("nextToken") or "").strip()
+        if not next_token:
+            return profiles
+        if next_token in seen:
+            raise KiroAuthError("Kiro profile discovery returned a repeated page token")
+        seen.add(next_token)
+    raise KiroAuthError("Kiro profile discovery exceeded 10 pages")
+
+
 def _ensure_profile_arn(creds) -> str:
     """Discover the IdC profile once; Builder ID must not make this denied call."""
     if creds.profile_arn:
@@ -362,19 +426,58 @@ def _ensure_profile_arn(creds) -> str:
     if getattr(creds, "is_builder_id", False):
         return ""
     regions = profile_regions(creds.region)
+    profiles: set[str] = set()
     for region in regions:
         # ponytail: fall through on empty results only; HTTP/auth errors must propagate.
-        data = _management(creds, "KiroControlPlaneBearerService.ListAvailableProfiles", {}, region=region)
-        for profile in data.get("profiles") or []:
-            if isinstance(profile, dict) and (arn := str(profile.get("profileArn") or profile.get("arn") or "").strip()):
-                creds.profile_arn = arn
-                remember_profile_arn(creds)
-                return arn
-    raise KiroAuthError(f"Kiro returned no profile ARN for this IAM Identity Center login in {' or '.join(regions)}")
+        profiles.update(_profiles_in_region(creds, region))
+    if not profiles:
+        raise KiroAuthError(f"Kiro returned no profile ARN for this IAM Identity Center login in {' or '.join(regions)}")
+    if len(profiles) > 1:
+        raise KiroAuthError("Multiple Kiro enterprise profiles found; import a credential with an explicit profileArn")
+    arn = next(iter(profiles))
+    creds.profile_arn = arn
+    remember_profile_arn(creds)
+    return arn
 
 
-def _chunk(model: str, delta: dict, finish: str | None = None) -> SimpleNamespace:
-    return SimpleNamespace(id=f"chatcmpl-{uuid.uuid4().hex}", object="chat.completion.chunk", created=int(time.time()), model=model, choices=[SimpleNamespace(index=0, delta=SimpleNamespace(**delta), finish_reason=finish)])
+def _token_usage(token_usage: dict) -> SimpleNamespace:
+    """Map Kiro's uncached/cache counts to OpenAI's prompt/completion buckets."""
+    def count(name: str) -> int:
+        try:
+            return max(0, int(token_usage.get(name) or 0))
+        except (TypeError, ValueError):
+            return 0
+
+    uncached = count("uncachedInputTokens")
+    cache_read = count("cacheReadInputTokens")
+    cache_write = count("cacheWriteInputTokens")
+    output = count("outputTokens")
+    prompt = uncached + cache_read + cache_write
+    return SimpleNamespace(
+        prompt_tokens=prompt,
+        completion_tokens=output,
+        total_tokens=prompt + output,
+        cache_read_input_tokens=cache_read,
+        cache_creation_input_tokens=cache_write,
+        prompt_tokens_details=SimpleNamespace(cached_tokens=cache_read, cache_write_tokens=cache_write),
+    )
+
+
+def _finish_reason(native_stop: str, context_full: bool, has_tools: bool) -> str:
+    """Kiro's stop reasons to the OpenAI chat contract Hermes consumes."""
+    if native_stop in {"MAX_TOKENS", "MODEL_CONTEXT_WINDOW_EXCEEDED"}:
+        return "length"
+    if native_stop == "TOOL_USE":
+        return "tool_calls"
+    if native_stop in {"END_TURN", "STOP_SEQUENCE"}:
+        return "stop"
+    if not native_stop and context_full:
+        return "length"
+    return "tool_calls" if has_tools else "stop"
+
+
+def _chunk(model: str, delta: dict, finish: str | None = None, usage: SimpleNamespace | None = None) -> SimpleNamespace:
+    return SimpleNamespace(id=f"chatcmpl-{uuid.uuid4().hex}", object="chat.completion.chunk", created=int(time.time()), model=model, choices=[SimpleNamespace(index=0, delta=SimpleNamespace(**delta), finish_reason=finish)], usage=usage)
 
 
 def _next_or_end(iterator):
@@ -606,42 +709,56 @@ class KiroClient:
     def _stream_impl(self, model: str, body: dict) -> Iterator[SimpleNamespace]:
         sent = False
         calls: dict[str, dict[str, str]] = {}
-        tools_sent = False
+        usage = None
+        native_stop = ""
+        context_full = False
         for event, data in self._events(body):
+            if event in {"error", "exception"} or data.get("error"):
+                raise KiroAuthError(f"Kiro stream error: {data.get('message') or data.get('error')}")
             if event == "assistantResponseEvent" and isinstance(data.get("content"), str) and data["content"]:
                 yield _chunk(model, {"role": "assistant" if not sent else None, "content": data["content"]})
                 sent = True
             elif event == "toolUseEvent":
                 self._add_tool_event(calls, data)
-            elif event == "metadataEvent" and data.get("stopReason") == "TOOL_USE":
-                if calls:
-                    yield _chunk(model, {"role": "assistant" if not sent else None, "tool_calls": self._tool_calls(calls)})
-                    tools_sent = sent = True
-                yield _chunk(model, {}, "tool_calls")
-                return
-            elif event == "metadataEvent" and str(data.get("stopReason") or "").upper() == "CONTENT_FILTERED":
-                raise KiroAuthError("Kiro declined the request (CONTENT_FILTERED)")
-            elif event in {"error", "exception"} or data.get("error"):
-                raise KiroAuthError(f"Kiro stream error: {data.get('message') or data.get('error')}")
+            elif event in {"metadataEvent", "messageMetadataEvent"}:
+                if isinstance(data.get("tokenUsage"), dict):
+                    usage = _token_usage(data["tokenUsage"])
+                reason = str(data.get("stopReason") or "").strip().upper()
+                if reason == "CONTENT_FILTERED":
+                    raise KiroAuthError("Kiro declined the request (CONTENT_FILTERED)")
+                if reason:
+                    native_stop = reason
+            elif event == "contextUsageEvent":
+                try:
+                    context_full = context_full or float(str(data.get("contextUsagePercentage"))) >= 100
+                except (TypeError, ValueError):
+                    pass
+        finish = _finish_reason(native_stop, context_full, bool(calls))
         if calls:
             yield _chunk(model, {"role": "assistant" if not sent else None, "tool_calls": self._tool_calls(calls)})
-            tools_sent = sent = True
-            yield _chunk(model, {}, "tool_calls")
+            yield _chunk(model, {}, "length" if finish == "length" else "tool_calls", usage=usage)
             return
-        if not sent and not tools_sent:
+        if not sent and native_stop != "TOOL_USE":
             raise KiroAuthError("Kiro closed a successful stream without an event")
-        yield _chunk(model, {}, "stop")
+        yield _chunk(model, {}, finish, usage=usage)
 
     def _complete(self, model: str, body: dict) -> _AwaitableResponse:
         text: list[str] = []
         tool_calls: list[SimpleNamespace] = []
         finish = "stop"
+        usage = None
         for chunk in self._stream(model, body):
-            delta = chunk.choices[0].delta
+            chunk_usage = getattr(chunk, "usage", None)
+            if chunk_usage:
+                usage = chunk_usage
+            if not getattr(chunk, "choices", None):
+                continue
+            choice = chunk.choices[0]
+            delta = choice.delta
             if content := getattr(delta, "content", None):
                 text.append(content)
             tool_calls.extend(getattr(delta, "tool_calls", None) or [])
-            finish = chunk.choices[0].finish_reason or finish
+            finish = choice.finish_reason or finish
         message = SimpleNamespace(role="assistant", content="".join(text) or None, tool_calls=tool_calls or None, reasoning=None, reasoning_content=None, reasoning_details=None)
-        usage = SimpleNamespace(prompt_tokens=0, completion_tokens=0, total_tokens=0, prompt_tokens_details=SimpleNamespace(cached_tokens=0))
+        usage = usage or _token_usage({})
         return _AwaitableResponse(model=model, choices=[SimpleNamespace(index=0, message=message, finish_reason=finish)], usage=usage)

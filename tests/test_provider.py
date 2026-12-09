@@ -33,6 +33,43 @@ def _register_local_profile():
     return provider
 
 
+@pytest.mark.parametrize("existing", [0, 1, 2])
+def test_account_warning_after_successful_add(monkeypatch, capsys, env, existing):
+    for index in range(existing):
+        credentials.persist_credentials(credentials.Credentials(
+            f"token-{index}", f"refresh-{index}", "id", "secret", "us-east-1",
+            BUILDER_ID_START_URL, time.time() + 3600,
+        ))
+    monkeypatch.setattr(credentials, "prompt_login_inputs", lambda *_: (BUILDER_ID_START_URL, "us-east-1"))
+    monkeypatch.setattr(credentials, "_device_login", lambda *_: (
+        credentials.Credentials("new-token", "new-refresh", "id", "secret", "us-east-1",
+                                BUILDER_ID_START_URL, time.time() + 3600), "url", "code",
+    ))
+    assert credentials.auth_handler("add", SimpleNamespace())
+    output = capsys.readouterr().out
+    warning = "Warning: Multiple Kiro accounts are configured."
+    assert (warning in output) == (existing > 0)
+    if existing:
+        assert output.index("Added Kiro") < output.index(warning)
+        assert "disable extra usage" in output
+    from agent.credential_pool import load_pool
+    pool = load_pool("kiro")
+    assert len(pool.entries()) == existing + 1
+    first, second = pool.select(), pool.select()
+    assert first is not None and second is not None
+    assert first.id == second.id  # fill_first, not round-robin
+
+
+def test_failed_add_does_not_warn(monkeypatch, capsys):
+    monkeypatch.setattr(credentials, "prompt_login_inputs", lambda *_: (BUILDER_ID_START_URL, "us-east-1"))
+    def fail(*args, **kwargs):
+        raise KiroAuthError("Login failed")
+    monkeypatch.setattr(credentials, "login", fail)
+    with pytest.raises(KiroAuthError):
+        credentials.auth_handler("add", SimpleNamespace())
+    assert "Warning:" not in capsys.readouterr().out
+
+
 def test_start_url_is_strict_and_region_maps():
     assert validate_start_url(BUILDER_ID_START_URL) == BUILDER_ID_START_URL
     assert validate_start_url("https://d-abc.awsapps.com/start/") == "https://d-abc.awsapps.com/start"
@@ -81,6 +118,72 @@ def test_nonstream_facade_returns_openai_shape(monkeypatch):
     response = instance.chat.completions.create(model="claude-sonnet-4.5", messages=[{"role": "user", "content": "hi"}])
     assert response.choices[0].message.content == "hello world"
     assert response.usage.total_tokens == 0
+
+
+@pytest.mark.parametrize("event_name", ["metadataEvent", "messageMetadataEvent"])
+def test_metadata_event_names_report_usage_cache_and_max_tokens(monkeypatch, event_name):
+    """Both frame names carry tokenUsage; a separate stop frame must not drop the usage."""
+    events = [
+        ("assistantResponseEvent", {"content": "partial"}),
+        (event_name, {"tokenUsage": {
+            "uncachedInputTokens": 11, "outputTokens": 7,
+            "cacheReadInputTokens": 5, "cacheWriteInputTokens": 3,
+        }}),
+        (event_name, {"stopReason": "MAX_TOKENS"}),
+    ]
+    instance = client.KiroClient()
+    monkeypatch.setattr(instance, "_events", lambda _: iter(events))
+    response = instance.chat.completions.create(model="claude-sonnet-4.5", messages=[{"role": "user", "content": "hi"}])
+    assert response.choices[0].finish_reason == "length"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens, response.usage.total_tokens) == (19, 7, 26)
+    assert response.usage.prompt_tokens_details.cached_tokens == 5
+    assert response.usage.prompt_tokens_details.cache_write_tokens == 3
+    assert (response.usage.cache_read_input_tokens, response.usage.cache_creation_input_tokens) == (5, 3)
+
+    chunks = list(instance.chat.completions.create(model="claude-sonnet-4.5", messages=[{"role": "user", "content": "hi"}], stream=True))
+    assert chunks[-1].choices[0].finish_reason == "length"
+    assert chunks[-1].usage.total_tokens == 26
+
+
+@pytest.mark.parametrize("stop,context,expected", [
+    ("STOP_SEQUENCE", None, "stop"),
+    ("MODEL_CONTEXT_WINDOW_EXCEEDED", None, "length"),
+    ("END_TURN", 100, "stop"),
+    ("", 100, "length"),
+])
+def test_stream_maps_kiro_stop_and_context_usage(monkeypatch, stop, context, expected):
+    events = [("assistantResponseEvent", {"content": "answer"})]
+    if context is not None:
+        events.append(("contextUsageEvent", {"contextUsagePercentage": context}))
+    if stop:
+        events.append(("metadataEvent", {"stopReason": stop}))
+    instance = client.KiroClient()
+    monkeypatch.setattr(instance, "_events", lambda _: iter(events))
+    assert list(instance.chat.completions.create(model="claude-sonnet-4.5", messages=[{"role": "user", "content": "hi"}], stream=True))[-1].choices[0].finish_reason == expected
+
+
+def test_max_tokens_with_tool_calls_keeps_length_finish(monkeypatch):
+    instance = client.KiroClient()
+    monkeypatch.setattr(instance, "_events", lambda _: iter([
+        ("toolUseEvent", {"name": "read_file", "toolUseId": "call_1", "input": {"path": "x"}}),
+        ("metadataEvent", {"stopReason": "MAX_TOKENS"}),
+    ]))
+    chunks = list(instance.chat.completions.create(model="claude-sonnet-4.5", messages=[{"role": "user", "content": "hi"}], stream=True))
+    assert chunks[-1].choices[0].finish_reason == "length"
+    assert chunks[-2].choices[0].delta.tool_calls[0].function.name == "read_file"
+
+
+def test_nonstream_accepts_a_usage_only_chunk(monkeypatch):
+    """OpenAI-style usage chunks have empty choices; _complete must not index choices[0]."""
+    instance = client.KiroClient()
+    chunks = [
+        SimpleNamespace(choices=[SimpleNamespace(delta=SimpleNamespace(content="hello"), finish_reason=None)], usage=None),
+        SimpleNamespace(choices=[], usage=client._token_usage({"uncachedInputTokens": 4, "outputTokens": 2})),
+    ]
+    monkeypatch.setattr(instance, "_stream", lambda *_args, **_kwargs: iter(chunks))
+    response = instance.chat.completions.create(model="claude-sonnet-4.5", messages=[{"role": "user", "content": "hi"}])
+    assert response.choices[0].message.content == "hello"
+    assert (response.usage.prompt_tokens, response.usage.completion_tokens) == (4, 2)
 
 
 def test_empty_success_stream_is_an_error(monkeypatch):
@@ -238,10 +341,16 @@ def test_idc_discovers_profile_arn_without_prompting(monkeypatch):
     creds = SimpleNamespace(region="us-east-1", api_region="us-east-1", access_token="token", profile_arn="", is_builder_id=False)
     monkeypatch.setattr(client, "get_credentials", lambda **_: creds)
     monkeypatch.setattr(client, "remember_profile_arn", lambda _: None)
-    monkeypatch.setattr(client, "_management", lambda *_, **__: calls.append(True) or {"profiles": [{"arn": "arn:aws:codewhisperer:us-east-1:1:profile/team"}]})
+
+    def fake_management(_creds, _target, _payload, *, region=""):
+        calls.append(region)
+        profiles = [{"arn": "arn:aws:codewhisperer:us-east-1:1:profile/team"}] if region == "us-east-1" else []
+        return {"profiles": profiles}
+
+    monkeypatch.setattr(client, "_management", fake_management)
     monkeypatch.setattr(client, "request", lambda method, url, **kwargs: captured.update(method=method, url=url, **kwargs) or SimpleNamespace())
     instance._open({"conversationState": {}})
-    assert calls and creds.profile_arn.endswith("profile/team")
+    assert calls == ["us-east-1", "eu-central-1"] and creds.profile_arn.endswith("profile/team")
     assert json.loads(captured["body"])["profileArn"] == creds.profile_arn
 
 
@@ -302,10 +411,7 @@ def test_idc_profile_region_routes_all_apis_and_preserves_refresh(monkeypatch, e
     assert client.list_model_ids() == ["live-regional-model"]
     assert client.get_usage_limits()["usageBreakdownList"] == []
     client.KiroClient()._open({"conversationState": {}})
-    first = runtime_region(idc_region)
-    expected = [f"management.{first}.kiro.dev"]
-    if first != profile_region:
-        expected.append(f"management.{profile_region}.kiro.dev")
+    expected = [f"management.{region}.kiro.dev" for region in credentials.profile_regions(idc_region)]
     assert management == expected
     host = "codewhisperer.us-east-1.amazonaws.com" if profile_region == "us-east-1" else "q.eu-central-1.amazonaws.com"
     assert rest == [(host, "/ListAvailableModels"), (host, "/getUsageLimits")]
@@ -375,11 +481,118 @@ def test_profile_arn_cannot_supply_an_untrusted_host_region(arn):
     assert creds.api_region == "eu-central-1"
 
 
+def test_profile_discovery_paginates_and_scans_regions(monkeypatch):
+    arn = "arn:aws:codewhisperer:eu-central-1:000000000000:profile/team"
+    creds = SimpleNamespace(region="eu-west-1", profile_arn="", is_builder_id=False, access_token="token")
+    calls = []
+
+    def fake_management(_creds, _target, payload, *, region=""):
+        calls.append((region, payload))
+        if region == "eu-central-1" and not payload:
+            return {"profiles": [], "nextToken": "page-2"}
+        if region == "eu-central-1":
+            return {"profiles": [{"profileArn": arn}]}
+        return {"profiles": []}
+
+    monkeypatch.setattr(client, "_management", fake_management)
+    monkeypatch.setattr(client, "remember_profile_arn", lambda _: None)
+    assert client._ensure_profile_arn(creds) == arn
+    assert creds.profile_arn == arn
+    assert calls == [
+        ("eu-central-1", {}),
+        ("eu-central-1", {"nextToken": "page-2"}),
+        ("us-east-1", {}),
+    ]
+
+
+def test_profile_discovery_rejects_multiple_or_invalid_profiles(monkeypatch):
+    creds = SimpleNamespace(region="us-east-1", profile_arn="", is_builder_id=False, access_token="token")
+    monkeypatch.setattr(client, "remember_profile_arn", lambda _: None)
+
+    def multiple(_creds, _target, _payload, *, region=""):
+        if region != "us-east-1":
+            return {"profiles": []}
+        return {"profiles": [
+            {"profileArn": "arn:aws:codewhisperer:us-east-1:1:profile/a"},
+            {"profileArn": "arn:aws:codewhisperer:us-east-1:1:profile/b"},
+        ]}
+
+    monkeypatch.setattr(client, "_management", multiple)
+    with pytest.raises(KiroAuthError, match="Multiple Kiro enterprise profiles"):
+        client._ensure_profile_arn(creds)
+
+    def invalid(_creds, _target, _payload, *, region=""):
+        return {"profiles": [{"profileArn": "arn:aws:codewhisperer:attacker.example:1:profile/x"}]} if region == "us-east-1" else {"profiles": []}
+
+    monkeypatch.setattr(client, "_management", invalid)
+    with pytest.raises(KiroAuthError, match="invalid profile ARN"):
+        client._ensure_profile_arn(creds)
+
+    def looping(_creds, _target, _payload, *, region=""):
+        return {"profiles": [], "nextToken": "same"}
+
+    monkeypatch.setattr(client, "_management", looping)
+    with pytest.raises(KiroAuthError, match="repeated page token"):
+        client._ensure_profile_arn(creds)
+
+
+def test_profile_discovery_preserves_an_explicit_profile(monkeypatch):
+    arn = "arn:aws:codewhisperer:us-east-1:000000000000:profile/explicit"
+    creds = SimpleNamespace(region="eu-west-1", profile_arn=arn, is_builder_id=False, access_token="token")
+    monkeypatch.setattr(client, "_management", lambda *_args, **_kwargs: pytest.fail("explicit profile must not trigger discovery"))
+    assert client._ensure_profile_arn(creds) == arn
+
+
 def test_model_discovery_failure_falls_back_and_logs(monkeypatch, caplog):
     monkeypatch.setattr(client, "get_credentials", lambda **_: (_ for _ in ()).throw(RuntimeError("boom")))
     with caplog.at_level("WARNING"):
         assert client.list_model_ids() == list(client._FALLBACK)
     assert "boom" in caplog.text
+
+
+def test_usage_prefers_precision_and_adds_only_active_grants():
+    data = {"usageBreakdownList": [{
+        "displayName": "Credit", "displayNamePlural": "credits",
+        "currentUsage": 99, "usageLimit": 100,
+        "currentUsageWithPrecision": 2.79, "usageLimitWithPrecision": 50.0,
+        "currentOveragesWithPrecision": 0, "overageCapWithPrecision": 10,
+        "nextDateReset": 1793491200.0,
+        "freeTrialInfo": {
+            "freeTrialStatus": "ACTIVE", "currentUsageWithPrecision": 10,
+            "usageLimitWithPrecision": 40, "freeTrialExpiry": 1794000000,
+        },
+        "bonuses": [
+            {"displayName": "Launch", "status": "ACTIVE", "currentUsage": 5, "usageLimit": 20, "expiresAt": 1794000000},
+            {"displayName": "Expired", "status": "EXPIRED", "currentUsage": 0, "usageLimit": 100},
+            {"displayName": "No status", "currentUsage": 0, "usageLimit": 30},
+            {"displayName": "Zero", "status": "ACTIVE", "currentUsage": 0, "usageLimit": 0},
+        ],
+    }]}
+
+    text = client.format_usage(data)
+    assert "- Credit: 2.79/50 (6%); resets 2026-11-01 00:00 UTC" in text
+    assert "  Total: 17.79/110 (16%)" in text
+    assert "  Free trial: 10/40 (25%); expires 2026-11-06 21:20 UTC" in text
+    assert "  Launch: 5/20 (25%); expires 2026-11-06 21:20 UTC" in text
+    assert "Expired" not in text and "No status" not in text and "Zero" not in text
+    assert "  Extra usage: 0/10 credits (0% of cap)" in text
+
+    snapshot = client.build_usage_snapshot(data)
+    assert [(window.label, window.used_percent) for window in snapshot.windows] == [
+        ("Credit", 5.58), ("Free trial", 25.0), ("Launch", 25.0),
+    ]
+    assert snapshot.details == ("Credit extra usage: 0/10",)
+
+
+def test_quota_rejects_non_finite_numbers():
+    assert client._quota_number("nan") is None
+    assert client._quota_number("inf") is None
+    assert client._quota_number("-inf") is None
+    assert client._quota_number("2.79") == 2.79
+    text = client.format_usage({"usageBreakdownList": [{
+        "displayName": "Credit", "currentUsageWithPrecision": "nan", "usageLimitWithPrecision": 50,
+    }]})
+    assert "nan%" not in text and "inf%" not in text
 
 
 def test_usage_splits_included_credit_from_overage():
@@ -439,6 +652,68 @@ def test_native_auth_add_persists_opaque_pool_metadata(monkeypatch, tmp_path):
         assert runtime["api_key"] == "access"
     finally:
         reset_hermes_home_override(token)
+
+
+def test_idc_login_discovers_profile_before_persisting(monkeypatch, env):
+    arn = "arn:aws:codewhisperer:us-east-1:000000000000:profile/team"
+    creds = credentials.Credentials(
+        "access", "refresh", "client", "secret", "us-east-1",
+        "https://example.awsapps.com/start", time.time() + 3600,
+    )
+    monkeypatch.setattr(credentials, "_device_login", lambda *_: (creds, "https://verify", "CODE"))
+    calls = []
+
+    def discover(value):
+        calls.append(value)
+        value.profile_arn = arn
+        return arn
+
+    monkeypatch.setattr(client, "_ensure_profile_arn", discover)
+    assert credentials.login("https://example.awsapps.com/start", "us-east-1") == ("https://verify", "CODE")
+    row = rows()[0]
+    assert calls == [creds]
+    assert credentials._PROFILE_ARNS[row.id] == arn
+    assert row.extra["profile_arn"] == arn
+    # A restart loses the process cache; the pool row must still carry the ARN.
+    credentials._PROFILE_ARNS.clear()
+    fresh = credentials.get_credentials()
+    assert (fresh.profile_arn, fresh.api_region) == (arn, "us-east-1")
+
+
+def test_explicit_iam_profile_survives_pool_reload_and_refresh(monkeypatch, env):
+    from agent.credential_pool import load_pool
+
+    arn = "arn:aws:codewhisperer:eu-central-1:000000000000:profile/explicit"
+    entry = credentials.persist_credentials(credentials.Credentials(
+        "access", "refresh", "client", "secret", "us-east-1",
+        "https://example.awsapps.com/start", time.time() + 3600, profile_arn=arn,
+    ))
+    assert entry.extra["profile_arn"] == arn
+    credentials._PROFILE_ARNS.clear()
+    fresh = credentials.get_credentials()
+    assert (fresh.profile_arn, fresh.api_region) == (arn, "eu-central-1")
+
+    monkeypatch.setattr(credentials, "_post", lambda *_: {
+        "accessToken": "new-access", "refreshToken": "new-refresh", "expiresIn": 3600,
+    })
+    refreshed = load_pool("kiro").try_refresh_matching(credential_id=entry.id)
+    assert refreshed is not None
+    assert refreshed.extra["profile_arn"] == arn
+    credentials._PROFILE_ARNS.clear()
+    fresh = credentials.get_credentials()
+    assert (fresh.profile_arn, fresh.api_region, fresh.access_token) == (arn, "eu-central-1", "new-access")
+
+
+def test_idc_login_does_not_persist_when_profile_discovery_fails(monkeypatch, env):
+    creds = credentials.Credentials(
+        "access", "refresh", "client", "secret", "us-east-1",
+        "https://example.awsapps.com/start", time.time() + 3600,
+    )
+    monkeypatch.setattr(credentials, "_device_login", lambda *_: (creds, "https://verify", "CODE"))
+    monkeypatch.setattr(client, "_ensure_profile_arn", lambda _: (_ for _ in ()).throw(KiroAuthError("no profile")))
+    with pytest.raises(KiroAuthError, match="no profile"):
+        credentials.login("https://example.awsapps.com/start", "us-east-1")
+    assert rows() == []
 
 
 def test_plugin_refresh_rotates_pool_row_and_preserves_metadata(monkeypatch, tmp_path):
@@ -1484,8 +1759,9 @@ def test_usage_reports_active_bonus_credits():
         ],
     }]}
     usage = client.format_usage(data)
-    assert "  Bonus Promo: 208.55/1,000 (21%), 791.45 left; expires 2026-12-01 08:00 UTC" in usage
+    assert "  Promo: 208.55/1,000 (21%); expires 2026-12-01 08:00 UTC" in usage
+    assert "  Total: 208.55/1,050 (20%)" in usage
     assert "Old" not in usage
     snapshot = client.build_usage_snapshot(data)
-    assert [w.label for w in snapshot.windows] == ["Credit", "Credit bonus: Promo"]
+    assert [w.label for w in snapshot.windows] == ["Credit", "Promo"]
     assert snapshot.windows[1].detail == "208.55/1000"
