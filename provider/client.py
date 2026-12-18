@@ -8,6 +8,7 @@ import json
 import logging
 import math
 import platform
+import re
 import time
 from datetime import datetime, timezone
 import urllib.parse
@@ -15,13 +16,30 @@ import uuid
 from types import SimpleNamespace
 from typing import Any, Iterator
 
-from capabilities import (
-    additional_model_request_fields_supported,
-    mark_additional_model_request_fields_unsupported,
-)
-from credentials import KiroAuthError, get_credentials, profile_regions, remember_profile_arn, runtime_region
-from transport import KiroHTTPError, request, request_json
-from translate import build_request
+if __package__:
+    from .capabilities import (
+        additional_model_request_fields_supported,
+        cache_point_supported,
+        mark_additional_model_request_fields_unsupported,
+        mark_cache_point_unsupported,
+        prompt_caching_limits,
+        record_prompt_caching_capabilities,
+    )
+    from .credentials import KiroAuthError, get_credentials, profile_regions, prompt_profile_arn, remember_profile_arn, runtime_region
+    from .transport import KiroHTTPError, request, request_json
+    from .translate import body_has_cache_points, build_request, conversation_id_for_scope, strip_cache_points
+else:  # Standalone recovery scripts run without importing the provider package.
+    from capabilities import (
+        additional_model_request_fields_supported,
+        cache_point_supported,
+        mark_additional_model_request_fields_unsupported,
+        mark_cache_point_unsupported,
+        prompt_caching_limits,
+        record_prompt_caching_capabilities,
+    )
+    from credentials import KiroAuthError, get_credentials, profile_regions, prompt_profile_arn, remember_profile_arn, runtime_region
+    from transport import KiroHTTPError, request, request_json
+    from translate import body_has_cache_points, build_request, conversation_id_for_scope, strip_cache_points
 
 _FALLBACK = ("claude-sonnet-4.5", "claude-haiku-4.5", "gpt-5.6-terra")
 _LOG = logging.getLogger(__name__)
@@ -93,28 +111,37 @@ def _model_id(body: dict) -> str:
     return model if isinstance(model, str) else ""
 
 
-def _rejects_additional_model_request_fields(exc: KiroHTTPError) -> bool:
+def _strings(value: Any) -> Iterator[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from _strings(item)
+    elif isinstance(value, list):
+        for item in value:
+            yield from _strings(item)
+
+
+def _invalid_body_mentions(exc: KiroHTTPError, *needles: str) -> bool:
+    """True for a 400 REQUEST_BODY_INVALID whose text contains any of ``needles`` (case-folded)."""
     if exc.status != 400:
         return False
     try:
         payload = json.loads(exc.body)
     except (TypeError, ValueError):
         return False
-
-    def strings(value: Any) -> Iterator[str]:
-        if isinstance(value, str):
-            yield value
-        elif isinstance(value, dict):
-            for item in value.values():
-                yield from strings(item)
-        elif isinstance(value, list):
-            for item in value:
-                yield from strings(item)
-
-    values = list(strings(payload))
+    values = list(_strings(payload))
     return "REQUEST_BODY_INVALID" in values and any(
-        _ADDITIONAL_FIELDS_KEY in value.casefold() for value in values
+        needle in value.casefold() for value in values for needle in needles
     )
+
+
+def _rejects_additional_model_request_fields(exc: KiroHTTPError) -> bool:
+    return _invalid_body_mentions(exc, _ADDITIONAL_FIELDS_KEY)
+
+
+def _rejects_cache_point(exc: KiroHTTPError) -> bool:
+    return _invalid_body_mentions(exc, "cachepoint", "cache_point")
 
 
 # Kiro's client-version gate (raised 2026-11-09) rejects requests whose identity does not
@@ -196,6 +223,7 @@ def list_model_ids() -> list[str]:
         if profile_arn:
             query["profileArn"] = profile_arn
         data = _rest(creds, "ListAvailableModels", query)
+        record_prompt_caching_capabilities(data.get("models") or [])
         models = [str(m["modelId"]) for m in data.get("models") or [] if isinstance(m, dict) and isinstance(m.get("modelId"), str)]
         if not models:
             _LOG.warning("Kiro returned no models; using the built-in fallback list.")
@@ -419,9 +447,9 @@ def _profiles_in_region(creds, region: str) -> list[str]:
     raise KiroAuthError("Kiro profile discovery exceeded 10 pages")
 
 
-def _ensure_profile_arn(creds) -> str:
+def _ensure_profile_arn(creds, *, profile_arn: str | None = None, interactive: bool = False) -> str:
     """Discover the IdC profile once; Builder ID must not make this denied call."""
-    if creds.profile_arn:
+    if creds.profile_arn and profile_arn is None:
         return creds.profile_arn
     if getattr(creds, "is_builder_id", False):
         return ""
@@ -432,12 +460,21 @@ def _ensure_profile_arn(creds) -> str:
         profiles.update(_profiles_in_region(creds, region))
     if not profiles:
         raise KiroAuthError(f"Kiro returned no profile ARN for this IAM Identity Center login in {' or '.join(regions)}")
-    if len(profiles) > 1:
-        raise KiroAuthError("Multiple Kiro enterprise profiles found; import a credential with an explicit profileArn")
-    arn = next(iter(profiles))
-    creds.profile_arn = arn
+    if profile_arn is not None:
+        if profile_arn not in profiles:
+            raise KiroAuthError("The requested Kiro profile ARN is not available for this IAM Identity Center login.")
+    elif len(profiles) == 1:
+        profile_arn = next(iter(profiles))
+    elif interactive:
+        profile_arn = prompt_profile_arn(profiles)
+    else:
+        raise KiroAuthError(
+            "Multiple Kiro enterprise profiles found; run `hermes auth add kiro` in a terminal, "
+            "set KIRO_PROFILE_ARN for that command, or use `commands.py login --profile-arn <ARN>`."
+        )
+    creds.profile_arn = profile_arn
     remember_profile_arn(creds)
-    return arn
+    return profile_arn
 
 
 def _token_usage(token_usage: dict) -> SimpleNamespace:
@@ -614,12 +651,26 @@ class KiroClient:
         retried_auth = False
         retried_without_additional_fields = False
         retried_adaptive_thinking = False
+        cache_retry = False
+        unsupported_model = ""
         while True:
             try:
                 opened = self._open(body, force_refresh=retried_auth, stale_access_token=stale_access_token)
                 response, stale_access_token = opened if isinstance(opened, tuple) else (opened, "")
                 break
             except KiroHTTPError as exc:
+                if not cache_retry and _rejects_cache_point(exc) and body_has_cache_points(body):
+                    # A size or placement error is about this request, not the model.
+                    payload = json.loads(exc.body)
+                    message = payload.get("message") if isinstance(payload, dict) else None
+                    if isinstance(message, str) and re.search(
+                        r"\b(?:unknown|unexpected|unrecognized|unsupported) (?:field|property|member) ['\"]?cache_?point\b",
+                        message, re.I,
+                    ):
+                        unsupported_model = _model_id(body)
+                    body = strip_cache_points(body)
+                    cache_retry = True
+                    continue
                 fields = body.get("additionalModelRequestFields")
                 if (
                     not retried_adaptive_thinking
@@ -654,7 +705,10 @@ class KiroClient:
 
         buffer = EventStreamBuffer()
         try:
-            while raw := response.read(8192):
+            # read1 returns as soon as any bytes arrive; read(n) can block until n bytes or EOF,
+            # which holds back small reasoning/text frames on a slow model.
+            read = getattr(response, "read1", None) or response.read
+            while raw := read(8192):
                 buffer.add_data(raw)
                 while True:
                     try:
@@ -669,16 +723,29 @@ class KiroClient:
                         payload = {}
                     if isinstance(payload, dict):
                         yield str(event.headers.get(":event-type") or ""), payload
+            if unsupported_model:
+                mark_cache_point_unsupported(unsupported_model)
         finally:
             release = getattr(response, "release_conn", None)
             if release:
                 release()
 
-    def _create(self, *, model: str, messages: list[dict], stream: bool = False, tools: Any = None, extra_body: dict | None = None, **_: Any):
+    def _create(self, *, model: str, messages: list[dict], stream: bool = False, tools: Any = None, extra_body: dict | None = None, prompt_cache_key: str | None = None, **_: Any):
         effort = _kiro_reasoning_fields(model, (extra_body or {}).get("reasoning"))
         if effort and not additional_model_request_fields_supported(model):
             effort = None
-        body = build_request(messages, tools, model, effort)
+        extra = extra_body or {}
+        conversation_id = extra.get("conversation_id")
+        if not isinstance(conversation_id, str) or not conversation_id.strip():
+            scope = prompt_cache_key if isinstance(prompt_cache_key, str) and prompt_cache_key.strip() else extra.get("prompt_cache_key")
+            conversation_id = conversation_id_for_scope(scope.strip()) if isinstance(scope, str) and scope.strip() else None
+        max_checkpoints, min_tokens = prompt_caching_limits(model)
+        body = build_request(
+            messages, tools, model, effort, conversation_id,
+            cache_point=cache_point_supported(model) and max_checkpoints > 0,
+            max_cache_checkpoints=max_checkpoints,
+            min_cache_tokens=min_tokens,
+        )
         if stream:
             return self._stream(model, body)
         try:
@@ -718,6 +785,9 @@ class KiroClient:
             if event == "assistantResponseEvent" and isinstance(data.get("content"), str) and data["content"]:
                 yield _chunk(model, {"role": "assistant" if not sent else None, "content": data["content"]})
                 sent = True
+            elif event == "reasoningContentEvent" and isinstance(data.get("text"), str) and data["text"]:
+                # Reasoning is neither content nor a completed reply: it does not set `sent`.
+                yield _chunk(model, {"reasoning_content": data["text"]})
             elif event == "toolUseEvent":
                 self._add_tool_event(calls, data)
             elif event in {"metadataEvent", "messageMetadataEvent"}:
@@ -744,6 +814,7 @@ class KiroClient:
 
     def _complete(self, model: str, body: dict) -> _AwaitableResponse:
         text: list[str] = []
+        reasoning: list[str] = []
         tool_calls: list[SimpleNamespace] = []
         finish = "stop"
         usage = None
@@ -757,8 +828,11 @@ class KiroClient:
             delta = choice.delta
             if content := getattr(delta, "content", None):
                 text.append(content)
+            if thought := getattr(delta, "reasoning_content", None):
+                reasoning.append(thought)
             tool_calls.extend(getattr(delta, "tool_calls", None) or [])
             finish = choice.finish_reason or finish
-        message = SimpleNamespace(role="assistant", content="".join(text) or None, tool_calls=tool_calls or None, reasoning=None, reasoning_content=None, reasoning_details=None)
+        thinking = "".join(reasoning) or None
+        message = SimpleNamespace(role="assistant", content="".join(text) or None, tool_calls=tool_calls or None, reasoning=thinking, reasoning_content=thinking, reasoning_details=None)
         usage = usage or _token_usage({})
         return _AwaitableResponse(model=model, choices=[SimpleNamespace(index=0, message=message, finish_reason=finish)], usage=usage)

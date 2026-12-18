@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import json
 import uuid
 from typing import Any
@@ -136,9 +137,107 @@ def _tool_turn(messages: list[dict], model: str) -> dict:
     return {"userInputMessage": item}
 
 
-def build_request(messages: list[dict], tools: Any, model: str, effort: dict | None, conversation_id: str | None = None) -> dict:
-    system = "\n\n".join(_text(m.get("content")) for m in messages if m.get("role") == "system").strip()
-    conversation = [m for m in messages if m.get("role") != "system"]
+def conversation_id_for_scope(scope: str) -> str:
+    """Stable Kiro conversationId for a cache scope; Kiro routes prompt caches by it."""
+    return uuid.uuid5(uuid.NAMESPACE_URL, f"hermes-kiro:{scope}").hex
+
+
+_CACHE_POINT = {"type": "default"}
+_CHARS_PER_TOKEN = 3
+_MAX_CACHE_CHECKPOINTS = 4
+
+
+def _cache_point() -> dict[str, dict[str, str]]:
+    return {"cachePoint": dict(_CACHE_POINT)}
+
+
+def _is_cache_point_entry(item: Any) -> bool:
+    return isinstance(item, dict) and set(item) == {"cachePoint"}
+
+
+def _history_message(item: dict) -> dict:
+    """The inner message of a history item (``userInputMessage`` or ``assistantResponseMessage``)."""
+    for key in ("userInputMessage", "assistantResponseMessage"):
+        if isinstance(item.get(key), dict):
+            return item[key]
+    return {}
+
+
+def _chars(value: Any) -> int:
+    return len(json.dumps(value, separators=(",", ":"), ensure_ascii=False))
+
+
+def _place_cache_points(user: dict, history: list[dict], specs: list[dict], max_checkpoints: int, min_tokens: int) -> None:
+    """Mark stable prefixes of the request with Kiro ``cachePoint`` checkpoints, within the budget.
+
+    Order of priority: end of the tool list, the last history message, a sliding anchor
+    earlier in the history, then (with no history) the current user message. Prefixes shorter
+    than ``min_tokens`` (estimated at 3 characters per token) are left unmarked.
+    """
+    budget = min(max(int(max_checkpoints), 0), _MAX_CACHE_CHECKPOINTS)
+    threshold = max(int(min_tokens), 1) * _CHARS_PER_TOKEN
+    if budget <= 0:
+        return
+    tools_chars = _chars(specs) if specs else 0
+    if specs and tools_chars >= threshold:
+        user["userInputMessageContext"]["tools"].append(_cache_point())
+        budget -= 1
+    if history:
+        if budget > 0 and tools_chars + _chars(history) >= threshold:
+            _history_message(history[-1])["cachePoint"] = dict(_CACHE_POINT)
+            budget -= 1
+            if budget > 0 and len(history) >= 3 and tools_chars + _chars(history[:-2]) >= threshold:
+                _history_message(history[-3])["cachePoint"] = dict(_CACHE_POINT)
+            elif budget > 0 and len(history) == 2:
+                first = _history_message(history[0])
+                if len(str(first.get("content") or "")) >= threshold:
+                    first["cachePoint"] = dict(_CACHE_POINT)
+    elif budget > 0 and len(str(user.get("content") or "")) >= threshold:
+        user["cachePoint"] = dict(_CACHE_POINT)
+
+
+def strip_cache_points(body: dict) -> dict:
+    """Return a copy of ``body`` without any Kiro ``cachePoint`` marker.
+
+    Only the places build_request writes to are touched, so a tool property that happens to be
+    called ``cachePoint`` survives.
+    """
+    clean = copy.deepcopy(body)
+    state = clean.get("conversationState")
+    if not isinstance(state, dict):
+        return clean
+    messages = [item for item in state.get("history") or [] if isinstance(item, dict)]
+    current = state.get("currentMessage")
+    if isinstance(current, dict):
+        messages.append(current)
+    for item in messages:
+        inner = _history_message(item)
+        inner.pop("cachePoint", None)
+        context = inner.get("userInputMessageContext")
+        if isinstance(context, dict) and isinstance(context.get("tools"), list):
+            context["tools"] = [tool for tool in context["tools"] if not _is_cache_point_entry(tool)]
+    return clean
+
+
+def body_has_cache_points(body: dict) -> bool:
+    """True when ``body`` carries a Kiro ``cachePoint`` marker that strip_cache_points would remove."""
+    return strip_cache_points(body) != body
+
+
+def build_request(
+    messages: list[dict],
+    tools: Any,
+    model: str,
+    effort: dict | None,
+    conversation_id: str | None = None,
+    *,
+    cache_point: bool = False,
+    max_cache_checkpoints: int = _MAX_CACHE_CHECKPOINTS,
+    min_cache_tokens: int = 1024,
+) -> dict:
+    instruction_roles = ("system", "developer")
+    system = "\n\n".join(_text(m.get("content")) for m in messages if m.get("role") in instruction_roles).strip()
+    conversation = [m for m in messages if m.get("role") not in instruction_roles]
     current = conversation.pop() if conversation and conversation[-1].get("role") in {"user", "tool"} else {"role": "user", "content": ""}
     current_tools = [current] if current.get("role") == "tool" else []
     while current_tools and conversation and conversation[-1].get("role") == "tool":
@@ -171,21 +270,20 @@ def build_request(messages: list[dict], tools: Any, model: str, effort: dict | N
         index += 1
 
     context: dict[str, Any] = {}
+    content = _TOOL if current_tools else _text(current.get("content"))
+    if system_pending:
+        content = f"{system_pending}\n\n{content}".strip()
+    user: dict[str, Any] = {"content": content or _EMPTY, "modelId": model, "origin": "KIRO_CLI"}
     if current_tools:
-        user: dict[str, Any] = {"content": _TOOL, "modelId": model, "origin": "KIRO_CLI"}
         context["toolResults"] = [_tool_result(message) for message in current_tools]
-    else:
-        content = _text(current.get("content"))
-        if system_pending:
-            content = f"{system_pending}\n\n{content}".strip()
-        content = content or _EMPTY
-        user = {"content": content, "modelId": model, "origin": "KIRO_CLI"}
     if images := _images(*(current_tools or [current])):
         user["images"] = images
     if specs := _tool_specs(tools, conversation + current_tools + ([] if current_tools else [current])):
         context["tools"] = specs
     if context:
         user["userInputMessageContext"] = context
+    if cache_point:
+        _place_cache_points(user, history, specs if "tools" in context else [], max_cache_checkpoints, min_cache_tokens)
     state: dict[str, Any] = {"chatTriggerType": "MANUAL", "agentTaskType": "vibe", "conversationId": conversation_id or uuid.uuid4().hex, "currentMessage": {"userInputMessage": user}}
     if history:
         state["history"] = history

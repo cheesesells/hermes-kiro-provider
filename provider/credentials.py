@@ -16,7 +16,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from hermes_constants import get_hermes_home
-from transport import KiroHTTPError, request_json
+
+if __package__:
+    from .transport import KiroHTTPError, request_json
+else:  # Standalone recovery scripts run without importing the provider package.
+    from transport import KiroHTTPError, request_json
 
 if TYPE_CHECKING:
     from agent.credential_pool import PooledCredential
@@ -434,10 +438,23 @@ def _social_login(provider: str) -> tuple[Credentials, str, str]:
     raise KiroAuthError("Device authorization expired; run login again")
 
 
+def prompt_profile_arn(profiles: set[str]) -> str:
+    choices = {str(n): arn for n, arn in enumerate(sorted(profiles), 1)}
+    menu = "".join(f"  {n}. {arn}\n" for n, arn in choices.items())
+    try:
+        choice = input(f"\nSelect a Kiro enterprise profile:\n\n{menu}\nChoice: ").strip()
+    except (EOFError, KeyboardInterrupt):
+        raise KiroAuthError("Kiro profile selection cancelled.") from None
+    if choice not in choices:
+        raise KiroAuthError(f"Choose a Kiro profile number from 1 to {len(choices)}.")
+    return choices[choice]
+
+
 def login(
     start_url: str = BUILDER_ID_START_URL,
     region: str = "us-east-1",
     *,
+    profile_arn: str | None = None,
     label: str | None = None,
     priority: int | None = None,
 ) -> tuple[str, str]:
@@ -458,9 +475,12 @@ def login(
     creds, uri, user_code = _device_login(start_url, region)
     # Discover before persisting: an unusable IAM login belongs in `hermes auth add kiro`,
     # not in every later request. Builder ID returns without a control-plane call.
-    from client import _ensure_profile_arn
+    if __package__:
+        from .client import _ensure_profile_arn
+    else:
+        from client import _ensure_profile_arn
 
-    _ensure_profile_arn(creds)
+    _ensure_profile_arn(creds, profile_arn=profile_arn, interactive=sys.stdin is not None and sys.stdin.isatty())
     entry = persist_credentials(creds, label=label, priority=priority)
     if creds.profile_arn:
         creds.credential_id = entry.id
@@ -659,6 +679,7 @@ def auth_handler(action: str, args: Any) -> bool:
     login(
         start_url,
         region,
+        profile_arn=os.getenv("KIRO_PROFILE_ARN"),
         label=getattr(args, "label", None),
         priority=getattr(args, "priority", None),
     )

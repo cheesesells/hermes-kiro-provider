@@ -10,17 +10,6 @@ from __future__ import annotations
 
 import sys
 import time
-from pathlib import Path
-
-_HERE = Path(__file__).resolve().parent
-if str(_HERE) not in sys.path:  # direct `python commands.py` run
-    sys.path.insert(0, str(_HERE))
-
-def _status_line() -> str:
-    from credentials import get_credentials
-    creds = get_credentials()
-    return (f"Kiro logged in; region={creds.region}; runtime region={creds.api_region}; "
-            f"expires_in={int(creds.expires_at - time.time())}s")
 
 
 # --- legacy standalone argparse surface --------------------------------------------------
@@ -32,6 +21,7 @@ def setup_parser(parser) -> None:
     login_parser.add_argument(
         "--region", help="IAM Identity Center region (ignored for Google and GitHub); omit for interactive setup"
     )
+    login_parser.add_argument("--profile-arn", help="Kiro profile ARN for IAM Identity Center login")
     sub.add_parser("status", help="Show Kiro login status")
     sub.add_parser("usage", help="Show Kiro usage allowances")
     logout_parser = sub.add_parser("logout", help="Forget Hermes' native Kiro login")
@@ -39,27 +29,35 @@ def setup_parser(parser) -> None:
 
 
 def handle(args) -> None:
+    if __package__:
+        from . import credentials
+    else:
+        import credentials
+
     command = getattr(args, "kiro_command", "status")
     if command == "login":
-        from credentials import login, prompt_login_inputs
-        login(*prompt_login_inputs(args.start_url, args.region))
+        credentials.login(*credentials.prompt_login_inputs(args.start_url, args.region), profile_arn=args.profile_arn)
         print("Kiro login saved. New CLI chats can use it immediately; restart only a running Hermes gateway.")
         return
     if command == "usage":
-        from client import format_usage, get_usage_limits
-        print(format_usage(get_usage_limits()))
+        if __package__:
+            from . import client
+        else:
+            import client
+        print(client.format_usage(client.get_usage_limits()))
         return
     if command == "logout":
-        from credentials import logout
         confirmed = getattr(args, "yes", False) or (
             sys.stdin.isatty()
             and input("Forget Hermes' Kiro credentials? [y/N] ").strip().lower() in {"y", "yes"})
         if not confirmed:
             print("Kiro logout cancelled.")
             return
-        print("Kiro credentials removed." if logout() else "Kiro was already logged out.")
+        print("Kiro credentials removed." if credentials.logout() else "Kiro was already logged out.")
         return
-    print(_status_line())
+    creds = credentials.get_credentials()
+    print(f"Kiro logged in; region={creds.region}; runtime region={creds.api_region}; "
+          f"expires_in={int(creds.expires_at - time.time())}s")
 
 
 # --- rescue entrypoint: no Hermes plugin API imports, works when registration fails -------
